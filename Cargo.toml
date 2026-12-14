@@ -1,0 +1,27 @@
+[package]
+name = "fast_tag_viewer"
+version = "0.2.0"
+edition = "2021"
+authors = ["AlexRhine <270065495@qq.com>"]
+description = "Ultra-fast ACDSee-inspired image tagging and dataset cleaning viewer in Rust"
+repository = "https://github.com/AlexRhine/FastTagViewer"
+license = "PolyForm-Noncommercial-1.0.0"
+
+[dependencies]
+eframe = { version = "0.29.1", default-features = false, features = ["default_fonts", "glow"] }
+egui = "0.29.1"
+image = { version = "0.25.5", default-features = false, features = ["jpeg", "png", "webp", "bmp", "gif", "tiff"] }
+zune-jpeg = "0.4.14"
+fast_image_resize = "4.2.1"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+crossbeam-channel = "0.5"
+dirs = "5.0"
+rfd = "0.15"
+trash = "5.2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
