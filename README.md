@@ -10,7 +10,6 @@
 </p>
 
 ---
-![Uploading image.png…]()
 
 ## 核心特性
 
