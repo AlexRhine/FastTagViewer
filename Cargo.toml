@@ -1,9 +1,9 @@
 [package]
 name = "fast_tag_viewer"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 authors = ["AlexRhine <270065495@qq.com>"]
-description = "Ultra-fast ACDSee-inspired image tagging and dataset cleaning viewer in Rust"
+description = "代替 ACDSee 的开源 Rust 精简功能版本 - Ultra-fast image tagging and dataset cleaning viewer"
 repository = "https://github.com/AlexRhine/FastTagViewer"
 license = "PolyForm-Noncommercial-1.0.0"
 

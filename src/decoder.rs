@@ -1,4 +1,4 @@
-use crate::storage::thumb_cache_path;
+use crate::storage::{log_warn, thumb_cache_path};
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use egui::ColorImage;
 use fast_image_resize::images::Image as FirImage;
@@ -303,7 +303,13 @@ fn worker_loop(
                 use_disk_cache,
                 &mut resizer,
             ),
-            DecodeKind::Full => decode_full(&job.path, &mut resizer),
+            DecodeKind::Full => {
+                let r = decode_full(&job.path, &mut resizer);
+                if let Err(ref e) = r {
+                    log_warn("decoder", format!("大图解码失败 ({}): {}", job.path.display(), e));
+                }
+                r
+            }
         };
 
         if let Ok(mut inner) = queue.0.lock() {

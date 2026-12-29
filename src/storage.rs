@@ -1,9 +1,55 @@
 use crate::model::{mask_to_vec, vec_to_mask, SortBy, TagMask};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+static LOG_MUTEX: Mutex<()> = Mutex::new(());
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+const MAX_LOG_BYTES: u64 = 2 * 1024 * 1024; // 2 MB auto-rotation
+
+#[repr(C)]
+#[derive(Default)]
+struct Win32SystemTime {
+    year: u16,
+    month: u16,
+    day_of_week: u16,
+    day: u16,
+    hour: u16,
+    minute: u16,
+    second: u16,
+    milliseconds: u16,
+}
+
+#[cfg(target_os = "windows")]
+extern "system" {
+    fn GetLocalTime(lp_system_time: *mut Win32SystemTime);
+}
+
+fn local_timestamp_string() -> String {
+    #[cfg(target_os = "windows")]
+    unsafe {
+        let mut st = Win32SystemTime::default();
+        GetLocalTime(&mut st);
+        return format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03}",
+            st.year, st.month, st.day, st.hour, st.minute, st.second, st.milliseconds
+        );
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        format!("unix:{secs}")
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ThemeMode {
@@ -49,6 +95,127 @@ pub fn tags_store_dir() -> PathBuf {
 
 pub fn thumb_cache_dir() -> PathBuf {
     app_data_dir().join("thumb_cache")
+}
+
+pub fn logs_dir() -> PathBuf {
+    app_data_dir().join("logs")
+}
+
+pub fn log_file_path() -> PathBuf {
+    logs_dir().join("fast_tag_viewer.log")
+}
+
+pub fn write_log(level: &str, category: &str, message: &str) {
+    let Ok(_guard) = LOG_MUTEX.lock() else {
+        return;
+    };
+    let dir = logs_dir();
+    if fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let path = log_file_path();
+    if let Ok(meta) = fs::metadata(&path) {
+        if meta.len() >= MAX_LOG_BYTES {
+            let old = dir.join("fast_tag_viewer.old.log");
+            let _ = fs::remove_file(&old);
+            let _ = fs::rename(&path, &old);
+        }
+    }
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) {
+        let ts = local_timestamp_string();
+        let clean_msg = message.replace('\r', " ").replace('\n', " | ");
+        let _ = writeln!(file, "[{}] [{}] [{}] {}", ts, level, category, clean_msg);
+        let _ = file.flush();
+    }
+}
+
+pub fn log_info(category: &str, msg: impl AsRef<str>) {
+    write_log("INFO", category, msg.as_ref());
+}
+
+pub fn log_warn(category: &str, msg: impl AsRef<str>) {
+    write_log("WARN", category, msg.as_ref());
+}
+
+pub fn log_error(category: &str, msg: impl AsRef<str>) {
+    write_log("ERROR", category, msg.as_ref());
+}
+
+/// Install a global panic hook that records any crash location, message, thread, and backtrace
+/// into `%LOCALAPPDATA%\FastTagViewer\logs\fast_tag_viewer.log`.
+pub fn install_panic_logger(app_version: &'static str) {
+    let prev_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let thread_name = thread::current()
+            .name()
+            .unwrap_or("unnamed")
+            .to_string();
+        let location = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "unknown".to_string());
+        let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            (*s).to_string()
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "Box<dyn Any>".to_string()
+        };
+        let bt = std::backtrace::Backtrace::force_capture();
+        if let Ok(_guard) = LOG_MUTEX.lock() {
+            let dir = logs_dir();
+            let _ = fs::create_dir_all(&dir);
+            let path = log_file_path();
+            if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) {
+                let ts = local_timestamp_string();
+                let _ = writeln!(
+                    file,
+                    "\r\n==================== CRASH / PANIC (v{}) ====================",
+                    app_version
+                );
+                let _ = writeln!(file, "Time    : {}", ts);
+                let _ = writeln!(file, "Thread  : {}", thread_name);
+                let _ = writeln!(file, "Location: {}", location);
+                let _ = writeln!(file, "Message : {}", payload);
+                let _ = writeln!(file, "Backtrace:\r\n{}", bt);
+                let _ = writeln!(
+                    file,
+                    "===============================================================\r\n"
+                );
+                let _ = file.flush();
+            }
+        }
+        prev_hook(info);
+    }));
+}
+
+/// Write `bytes` atomically to `dest_path` using a unique temp file + brief retry loop
+/// so Windows Defender / corporate EDR filter drivers (`ztsmtray` etc.) briefly scanning
+/// `.json` files never trigger transient sharing-violation or access-denied errors.
+fn write_file_atomic_with_retry(dest_path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let tmp = dest_path.with_extension(format!("json.{}.{}.tmp", pid, seq));
+    fs::write(&tmp, bytes).map_err(|e| format!("写入临时文件失败: {e}"))?;
+
+    let mut last_err = String::new();
+    for attempt in 0..5 {
+        if fs::rename(&tmp, dest_path).is_ok() {
+            return Ok(());
+        }
+        let _ = fs::remove_file(dest_path);
+        match fs::rename(&tmp, dest_path) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = e.to_string();
+                if attempt < 4 {
+                    thread::sleep(Duration::from_millis(15 * (attempt + 1)));
+                }
+            }
+        }
+    }
+    let _ = fs::remove_file(&tmp);
+    Err(format!("替换文件失败: {last_err}"))
 }
 
 /// Canonical case-insensitive Windows path key: `X:\foo\bar\` -> `x:\foo\bar`, `X:\` -> `x:`
@@ -148,11 +315,12 @@ pub fn save_folder_tags(
     };
 
     let json = serde_json::to_string_pretty(&record).map_err(|e| format!("序列化失败: {e}"))?;
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, json.as_bytes()).map_err(|e| format!("写入临时标签文件失败: {e}"))?;
-    if fs::rename(&tmp, &path).is_err() {
-        let _ = fs::remove_file(&path);
-        fs::rename(&tmp, &path).map_err(|e| format!("替换标签文件失败: {e}"))?;
+    if let Err(e) = write_file_atomic_with_retry(&path, json.as_bytes()) {
+        log_error(
+            "storage",
+            format!("save_folder_tags 失败 ({}): {}", folder.display(), e),
+        );
+        return Err(e);
     }
     Ok(())
 }
@@ -246,12 +414,18 @@ pub fn default_clear_tag_key() -> String {
     "0".into()
 }
 
+pub fn default_clear_tag_alt_key() -> String {
+    "`".into()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
     pub last_folder: Option<String>,
     pub thumb_size: f32,
     pub bottom_panel_height: f32,
+    pub grid_panel_height: f32,
+    pub album_multi_row: bool,
     pub left_panel_width: f32,
     pub show_left_panel: bool,
     pub auto_next_on_tag: bool,
@@ -262,6 +436,7 @@ pub struct AppConfig {
     pub tag_names: [String; 9],
     pub tag_keys: [String; 9],
     pub clear_tag_key: String,
+    pub clear_tag_key_alt: String,
 }
 
 impl Default for AppConfig {
@@ -269,7 +444,9 @@ impl Default for AppConfig {
         Self {
             last_folder: None,
             thumb_size: 112.0,
-            bottom_panel_height: 168.0,
+            bottom_panel_height: 176.0,
+            grid_panel_height: 350.0,
+            album_multi_row: false,
             left_panel_width: 245.0,
             show_left_panel: true,
             auto_next_on_tag: false,
@@ -290,6 +467,7 @@ impl Default for AppConfig {
             ],
             tag_keys: default_tag_keys(),
             clear_tag_key: default_clear_tag_key(),
+            clear_tag_key_alt: default_clear_tag_alt_key(),
         }
     }
 }
@@ -299,22 +477,25 @@ pub fn load_config() -> AppConfig {
     let Ok(text) = fs::read_to_string(&path) else {
         return AppConfig::default();
     };
-    serde_json::from_str(&text).unwrap_or_default()
+    match serde_json::from_str(&text) {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            log_warn("config", format!("解析 config.json 失败，已使用默认配置: {e}"));
+            AppConfig::default()
+        }
+    }
 }
 
 pub fn save_config(cfg: &AppConfig) {
     let dir = app_data_dir();
-    if fs::create_dir_all(&dir).is_err() {
+    if let Err(e) = fs::create_dir_all(&dir) {
+        log_error("config", format!("创建配置目录失败: {e}"));
         return;
     }
     let path = dir.join("config.json");
     if let Ok(json) = serde_json::to_string_pretty(cfg) {
-        let tmp = path.with_extension("json.tmp");
-        if fs::write(&tmp, json.as_bytes()).is_ok() {
-            if fs::rename(&tmp, &path).is_err() {
-                let _ = fs::remove_file(&path);
-                let _ = fs::rename(&tmp, &path);
-            }
+        if let Err(e) = write_file_atomic_with_retry(&path, json.as_bytes()) {
+            log_error("config", format!("保存 config.json 失败: {e}"));
         }
     }
 }

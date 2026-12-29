@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 pub const APP_NAME: &str = "FastTagViewer";
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const APP_RELEASE_DATE: &str = "2026-12-14";
+pub const APP_RELEASE_DATE: &str = "2026-12-29";
 pub const APP_AUTHOR: &str = "AlexRhine";
 pub const APP_GITHUB_URL: &str = "https://github.com/AlexRhine/FastTagViewer";
 pub const APP_EMAIL: &str = "270065495@qq.com";
@@ -31,6 +31,9 @@ fn load_window_icon() -> Option<egui::IconData> {
 }
 
 fn main() -> eframe::Result<()> {
+    storage::install_panic_logger(APP_VERSION);
+    storage::log_info("startup", format!("{} v{} 启动", APP_NAME, APP_VERSION));
+
     let initial_arg = std::env::args_os().nth(1).map(PathBuf::from);
 
     let mut viewport = egui::ViewportBuilder::default()
@@ -48,9 +51,13 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
 
-    eframe::run_native(
+    let res = eframe::run_native(
         APP_NAME,
         options,
         Box::new(move |cc| Ok(Box::new(FastTagApp::new(cc, initial_arg)))),
-    )
+    );
+    if let Err(ref e) = res {
+        storage::log_error("eframe", format!("eframe 运行异常退出: {e}"));
+    }
+    res
 }

@@ -51,6 +51,9 @@ pub fn vec_to_mask(tags: &[u8]) -> TagMask {
 pub struct ImageEntry {
     pub id: u64,
     pub path: PathBuf,
+    pub source_dir: PathBuf,
+    pub folder_name: String,
+    pub folder_order: usize,
     pub file_name: String,
     pub file_name_lower: String,
     pub file_size: u64,
@@ -128,6 +131,18 @@ impl FilterState {
     }
 }
 
+/// Normalize characters for Windows-like sorting (fullwidth ASCII punctuation such as `！`
+/// maps to halfwidth `!` so `！标签分类` sorts at the very top of directory trees).
+fn normalize_sort_char(c: char) -> char {
+    match c {
+        '\u{FF01}'..='\u{FF0F}'
+        | '\u{FF1A}'..='\u{FF20}'
+        | '\u{FF3B}'..='\u{FF40}'
+        | '\u{FF5B}'..='\u{FF5E}' => char::from_u32((c as u32) - 0xFEE0).unwrap_or(c),
+        _ => c.to_ascii_lowercase(),
+    }
+}
+
 /// Natural filename comparison: "img_2.jpg" < "img_10.jpg" (case-insensitive).
 pub fn natural_cmp(a: &str, b: &str) -> Ordering {
     let mut ia = a.chars().peekable();
@@ -169,11 +184,16 @@ pub fn natural_cmp(a: &str, b: &str) -> Ordering {
                         return len_ord;
                     }
                 } else {
-                    let la = ca.to_ascii_lowercase();
-                    let lb = cb.to_ascii_lowercase();
-                    let ord = la.cmp(&lb);
+                    let na = normalize_sort_char(ca);
+                    let nb = normalize_sort_char(cb);
+                    let ord = na.cmp(&nb);
                     if ord != Ordering::Equal {
                         return ord;
+                    }
+                    let la = ca.to_ascii_lowercase();
+                    let lb = cb.to_ascii_lowercase();
+                    if la != lb {
+                        return la.cmp(&lb);
                     }
                     ia.next();
                     ib.next();
@@ -474,20 +494,29 @@ pub fn sort_view(items: &[ImageEntry], view: &mut [usize], sort_by: SortBy) {
         let ea = &items[a];
         let eb = &items[b];
         match sort_by {
-            SortBy::NameAsc => natural_cmp(&ea.file_name, &eb.file_name),
-            SortBy::NameDesc => natural_cmp(&eb.file_name, &ea.file_name),
+            SortBy::NameAsc => ea
+                .folder_order
+                .cmp(&eb.folder_order)
+                .then_with(|| natural_cmp(&ea.file_name, &eb.file_name)),
+            SortBy::NameDesc => eb
+                .folder_order
+                .cmp(&ea.folder_order)
+                .then_with(|| natural_cmp(&eb.file_name, &ea.file_name)),
             SortBy::ModifiedDesc => eb
                 .modified_secs
                 .cmp(&ea.modified_secs)
-                .then_with(|| natural_cmp(&ea.file_name, &eb.file_name)),
+                .then_with(|| natural_cmp(&ea.file_name, &eb.file_name))
+                .then_with(|| ea.folder_order.cmp(&eb.folder_order)),
             SortBy::ModifiedAsc => ea
                 .modified_secs
                 .cmp(&eb.modified_secs)
-                .then_with(|| natural_cmp(&ea.file_name, &eb.file_name)),
+                .then_with(|| natural_cmp(&ea.file_name, &eb.file_name))
+                .then_with(|| ea.folder_order.cmp(&eb.folder_order)),
             SortBy::SizeDesc => eb
                 .file_size
                 .cmp(&ea.file_size)
-                .then_with(|| natural_cmp(&ea.file_name, &eb.file_name)),
+                .then_with(|| natural_cmp(&ea.file_name, &eb.file_name))
+                .then_with(|| ea.folder_order.cmp(&eb.folder_order)),
         }
     });
 }
@@ -508,6 +537,9 @@ mod tests {
             .map(|i| ImageEntry {
                 id: (i + 1) as u64,
                 path: PathBuf::from(format!("img_{}.jpg", i + 1)),
+                source_dir: PathBuf::from("."),
+                folder_name: "dir".to_string(),
+                folder_order: 0,
                 file_name: format!("img_{}.jpg", i + 1),
                 file_name_lower: format!("img_{}.jpg", i + 1),
                 file_size: 1000,
@@ -595,5 +627,36 @@ mod tests {
         let mut names = vec!["img_10.jpg", "img_2.jpg", "img_1.jpg", "img_20.jpg"];
         names.sort_by(|a, b| natural_cmp(a, b));
         assert_eq!(names, vec!["img_1.jpg", "img_2.jpg", "img_10.jpg", "img_20.jpg"]);
+    }
+
+    #[test]
+    fn test_natural_sort_fullwidth_classify_folder_first() {
+        let mut names = vec!["测试文件夹", "abc", "01", "！标签分类"];
+        names.sort_by(|a, b| natural_cmp(a, b));
+        assert_eq!(names, vec!["！标签分类", "01", "abc", "测试文件夹"]);
+    }
+
+    #[test]
+    fn test_multi_folder_sort_view() {
+        let mut items = mk_items(4);
+        items[0].folder_order = 1;
+        items[0].file_name = "a.jpg".into();
+        items[0].file_size = 500;
+        items[1].folder_order = 0;
+        items[1].file_name = "z.jpg".into();
+        items[1].file_size = 100;
+        items[2].folder_order = 1;
+        items[2].file_name = "b.jpg".into();
+        items[2].file_size = 900;
+        items[3].folder_order = 0;
+        items[3].file_name = "a.jpg".into();
+        items[3].file_size = 300;
+
+        let mut view = vec![0, 1, 2, 3];
+        sort_view(&items, &mut view, SortBy::NameAsc);
+        assert_eq!(view, vec![3, 1, 0, 2]);
+
+        sort_view(&items, &mut view, SortBy::SizeDesc);
+        assert_eq!(view, vec![2, 0, 3, 1]);
     }
 }
